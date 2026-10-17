@@ -68,8 +68,8 @@ make run-cluster-grpc-example-room        # backend "room" server
 
 - Two reporters: Prometheus (`pitaya.metrics.prometheus.enabled`, port 9090) and statsd (`pitaya.metrics.statsd.enabled`, DogStatsD client). Both are off by default. Each metric goes to every enabled reporter (`pkg/metrics/report.go`).
 - statsd `ReportSummary` always sends a DogStatsD timer (`TimeInMilliseconds`, `|ms`). Pitaya's summaries are in nanoseconds (`response_time_ns`, `handler_delay_ns`), so Datadog shows them as milliseconds. PR #508 (on `v2`) adds `pitaya.metrics.statsd.summaryashistogram` to send them as `|h`.
-- statsd `ReportHistogram` returns `ErrNotImplemented`. A metric that is only a histogram never reaches statsd.
-- Difference between the lines: on `v2`, `channel_capacity` is a gauge and `channel_capacity_histogram` is a histogram. On `main`, `channel_capacity` is a histogram and `channel_capacity_histogram` is gone. Statsd users therefore lose channel capacity on v3.
+- statsd `ReportHistogram` sends a DogStatsD histogram (`|h`).
+- Difference between the lines: on `v2`, `channel_capacity` is a gauge and `channel_capacity_histogram` is a histogram. On `main`, `channel_capacity` is a histogram and `channel_capacity_histogram` is gone. On statsd, `main` reports it as a DogStatsD histogram rather than a gauge.
 - Prometheus registers a `response_time_ns` histogram with buckets from 1 to 10000. In nanoseconds, that tops out at 10 µs.
 
 ## Tracing
