@@ -41,6 +41,8 @@ const ErrClientClosedRequest = "PIT-499"
 // ErrClosedRequest is a string code representing the closed request error
 const ErrClosedRequest = "PIT-498"
 
+const ErrRequestTimeout = "PIT-408"
+
 // Error is an error with a code, message and metadata
 type Error struct {
 	Code     string
