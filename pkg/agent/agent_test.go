@@ -26,9 +26,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"os"
 	"reflect"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -142,11 +144,75 @@ func TestKick(t *testing.T) {
 	writeTimeout := time.Second
 
 	mockConn := mocks.NewMockPlayerConn(ctrl)
+
+	heartbeatAndHandshakeMocks(mockEncoder)
+
 	mockEncoder.EXPECT().Encode(gomock.Any(), gomock.Nil()).Do(
 		func(typ packet.Type, d []byte) {
 			assert.EqualValues(t, packet.Kick, typ)
 		})
+	mockConn.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil)
 	mockConn.EXPECT().Write(gomock.Any()).Return(0, nil)
+
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
+
+	messageEncoder := message.NewMessagesEncoder(false)
+	mockSerializer.EXPECT().GetName()
+
+	sessionPool := session.NewSessionPool()
+	ag := newAgent(mockConn, mockDecoder, mockEncoder, mockSerializer, hbTime, writeTimeout, 10, dieChan, messageEncoder, nil, sessionPool)
+	c := context.Background()
+	err := ag.Kick(c)
+	assert.NoError(t, err)
+}
+
+func TestKickWriteError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSerializer := serializemocks.NewMockSerializer(ctrl)
+	mockEncoder := codecmocks.NewMockPacketEncoder(ctrl)
+	mockDecoder := codecmocks.NewMockPacketDecoder(ctrl)
+	dieChan := make(chan bool)
+	hbTime := time.Second
+	writeTimeout := time.Second
+
+	mockConn := mocks.NewMockPlayerConn(ctrl)
+
+	heartbeatAndHandshakeMocks(mockEncoder)
+
+	mockEncoder.EXPECT().Encode(gomock.Any(), gomock.Any()).Return([]byte{}, nil).AnyTimes()
+	mockConn.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil)
+	mockConn.EXPECT().Write(gomock.Any()).Return(0, assert.AnError)
+
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
+
+	messageEncoder := message.NewMessagesEncoder(false)
+	mockSerializer.EXPECT().GetName()
+
+	sessionPool := session.NewSessionPool()
+	ag := newAgent(mockConn, mockDecoder, mockEncoder, mockSerializer, hbTime, writeTimeout, 10, dieChan, messageEncoder, nil, sessionPool)
+	c := context.Background()
+	err := ag.Kick(c)
+	assert.Contains(t, err.Error(), assert.AnError.Error())
+}
+
+func TestKickEncodeError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSerializer := serializemocks.NewMockSerializer(ctrl)
+	mockEncoder := codecmocks.NewMockPacketEncoder(ctrl)
+	mockDecoder := codecmocks.NewMockPacketDecoder(ctrl)
+	dieChan := make(chan bool)
+	hbTime := time.Second
+	writeTimeout := time.Second
+
+	mockConn := mocks.NewMockPlayerConn(ctrl)
+
+	mockEncoder.EXPECT().Encode(packet.Type(packet.Handshake), gomock.Any()).Return([]byte{}, nil).AnyTimes()
+	mockEncoder.EXPECT().Encode(packet.Type(packet.Heartbeat), gomock.Any()).Return([]byte{}, nil).AnyTimes()
+	mockEncoder.EXPECT().Encode(packet.Type(packet.Kick), nil).Return(nil, assert.AnError)
 	messageEncoder := message.NewMessagesEncoder(false)
 
 	mockSerializer.EXPECT().GetName()
@@ -155,7 +221,79 @@ func TestKick(t *testing.T) {
 	ag := newAgent(mockConn, mockDecoder, mockEncoder, mockSerializer, hbTime, writeTimeout, 10, dieChan, messageEncoder, nil, sessionPool)
 	c := context.Background()
 	err := ag.Kick(c)
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, assert.AnError)
+}
+
+func TestKickNetworkErrors(t *testing.T) {
+	table := []struct {
+		name          string
+		writeError    error
+		expectedError string
+	}{
+		{
+			name:          "net.ErrClosed should return ErrClientClosedRequest",
+			writeError:    net.ErrClosed,
+			expectedError: e.ErrClientClosedRequest,
+		},
+		{
+			name:          "os.ErrDeadlineExceeded should return ErrRequestTimeout",
+			writeError:    os.ErrDeadlineExceeded,
+			expectedError: e.ErrRequestTimeout,
+		},
+		{
+			name:          "syscall.EPIPE should return ErrClosedRequest",
+			writeError:    &net.OpError{Err: syscall.EPIPE},
+			expectedError: e.ErrClosedRequest,
+		},
+		{
+			name:          "syscall.ECONNRESET should return ErrClientClosedRequest",
+			writeError:    &net.OpError{Err: syscall.ECONNRESET},
+			expectedError: e.ErrClientClosedRequest,
+		},
+		{
+			name:          "generic error should return ErrClosedRequest",
+			writeError:    assert.AnError,
+			expectedError: e.ErrClosedRequest,
+		},
+	}
+
+	for _, row := range table {
+		t.Run(row.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockSerializer := serializemocks.NewMockSerializer(ctrl)
+			mockEncoder := codecmocks.NewMockPacketEncoder(ctrl)
+			mockDecoder := codecmocks.NewMockPacketDecoder(ctrl)
+			dieChan := make(chan bool)
+			hbTime := time.Second
+			writeTimeout := time.Second
+
+			mockConn := mocks.NewMockPlayerConn(ctrl)
+
+			heartbeatAndHandshakeMocks(mockEncoder)
+
+			mockEncoder.EXPECT().Encode(packet.Type(packet.Kick), nil).Return([]byte{}, nil)
+
+			mockConn.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil)
+			mockConn.EXPECT().Write(gomock.Any()).Return(0, row.writeError)
+
+			mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
+
+			messageEncoder := message.NewMessagesEncoder(false)
+			mockSerializer.EXPECT().GetName()
+
+			sessionPool := session.NewSessionPool()
+			ag := newAgent(mockConn, mockDecoder, mockEncoder, mockSerializer, hbTime, writeTimeout, 10, dieChan, messageEncoder, nil, sessionPool)
+			c := context.Background()
+			err := ag.Kick(c)
+
+			var pitayaErr *e.Error
+			assert.True(t, errors.As(err, &pitayaErr))
+			assert.Equal(t, row.expectedError, pitayaErr.Code)
+			assert.Contains(t, err.Error(), row.writeError.Error())
+		})
+	}
 }
 
 func TestAgentSend(t *testing.T) {
@@ -658,7 +796,7 @@ func TestAgentClose(t *testing.T) {
 		}
 	}()
 
-	mockConn.EXPECT().RemoteAddr()
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close()
 	err = ag.Close()
 	assert.NoError(t, err)
@@ -685,7 +823,7 @@ func TestAgentRemoteAddr(t *testing.T) {
 	assert.NotNil(t, ag)
 
 	expected := &mockAddr{}
-	mockConn.EXPECT().RemoteAddr().Return(expected)
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(expected)
 	addr := ag.RemoteAddr()
 	assert.Equal(t, expected, addr)
 }
@@ -705,7 +843,7 @@ func TestAgentString(t *testing.T) {
 	ag := newAgent(mockConn, nil, mockEncoder, mockSerializer, time.Second, time.Second, 0, nil, mockMessageEncoder, nil, sessionPool).(*agentImpl)
 	assert.NotNil(t, ag)
 
-	mockConn.EXPECT().RemoteAddr().Return(&mockAddr{})
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	expected := fmt.Sprintf("Remote=remote-string, LastTime=%d", ag.lastAt)
 	str := ag.String()
 	assert.Equal(t, expected, str)
@@ -1018,13 +1156,13 @@ func TestAgentHeartbeat(t *testing.T) {
 	mockEncoder := codecmocks.NewMockPacketEncoder(ctrl)
 	heartbeatAndHandshakeMocks(mockEncoder)
 	mockConn := mocks.NewMockPlayerConn(ctrl)
-	mockMessageEncoder := messagemocks.NewMockEncoder(ctrl)
+	messageEncoder := message.NewMessagesEncoder(false)
 	mockSerializer.EXPECT().GetName()
 	sessionPool := session.NewSessionPool()
-	ag := newAgent(mockConn, nil, mockEncoder, mockSerializer, 1*time.Second, time.Second, 1, nil, mockMessageEncoder, nil, sessionPool).(*agentImpl)
+	ag := newAgent(mockConn, nil, mockEncoder, mockSerializer, 1*time.Second, time.Second, 1, nil, messageEncoder, nil, sessionPool).(*agentImpl)
 	assert.NotNil(t, ag)
 
-	mockConn.EXPECT().RemoteAddr().MaxTimes(1)
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close().MaxTimes(1)
 
 	die := false
@@ -1053,13 +1191,13 @@ func TestAgentHeartbeatExitsIfConnError(t *testing.T) {
 	mockEncoder := codecmocks.NewMockPacketEncoder(ctrl)
 	heartbeatAndHandshakeMocks(mockEncoder)
 	mockConn := mocks.NewMockPlayerConn(ctrl)
-	mockMessageEncoder := messagemocks.NewMockEncoder(ctrl)
+	messageEncoder := message.NewMessagesEncoder(false)
 	mockSerializer.EXPECT().GetName()
 	sessionPool := session.NewSessionPool()
-	ag := newAgent(mockConn, nil, mockEncoder, mockSerializer, 1*time.Second, time.Second, 1, nil, mockMessageEncoder, nil, sessionPool).(*agentImpl)
+	ag := newAgent(mockConn, nil, mockEncoder, mockSerializer, 1*time.Second, time.Second, 1, nil, messageEncoder, nil, sessionPool).(*agentImpl)
 	assert.NotNil(t, ag)
 
-	mockConn.EXPECT().RemoteAddr().MaxTimes(1)
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close().MaxTimes(1)
 
 	die := false
@@ -1091,7 +1229,7 @@ func TestAgentHeartbeatExitsOnStopHeartbeat(t *testing.T) {
 	mockConn := mocks.NewMockPlayerConn(ctrl)
 	messageEncoder := message.NewMessagesEncoder(false)
 
-	mockConn.EXPECT().RemoteAddr().MaxTimes(1)
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close().MaxTimes(1)
 
 	mockSerializer.EXPECT().GetName()
@@ -1138,7 +1276,7 @@ func TestAgentWriteChSend(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(1)
-	mockConn.EXPECT().RemoteAddr().Times(2).Return(&mockAddr{})
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil)
 	mockConn.EXPECT().Write(expectedPacket).Do(func(b []byte) {
 		time.Sleep(10 * time.Millisecond)
@@ -1185,7 +1323,7 @@ func TestAgentHandle(t *testing.T) {
 	})
 
 	// ag.Close on method exit
-	mockConn.EXPECT().RemoteAddr().MaxTimes(2)
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close().MaxTimes(1)
 
 	ag.chSend <- pendingWrite{ctx: nil, data: expectedBytes, err: nil}
@@ -1248,7 +1386,7 @@ func TestIPVersion(t *testing.T) {
 			mockConn := mocks.NewMockPlayerConn(ctrl)
 			mockAddr := &customMockAddr{str: table.addr}
 
-			mockConn.EXPECT().RemoteAddr().Return(mockAddr)
+			mockConn.EXPECT().RemoteAddr().AnyTimes().Return(mockAddr)
 			a := &agentImpl{conn: mockConn}
 
 			assert.Equal(t, table.ipVersion, a.IPVersion())
@@ -1264,6 +1402,8 @@ func TestAgentWriteChSendWriteError(t *testing.T) {
 	mockSerializer.EXPECT().GetName()
 
 	mockEncoder := codecmocks.NewMockPacketEncoder(ctrl)
+	heartbeatAndHandshakeMocks(mockEncoder)
+
 	mockConn := mocks.NewMockPlayerConn(ctrl)
 	messageEncoder := message.NewMessagesEncoder(false)
 	mockMetricsReporter := metricsmocks.NewMockReporter(ctrl)
@@ -1292,7 +1432,7 @@ func TestAgentWriteChSendWriteError(t *testing.T) {
 	mockMetricsReporter.EXPECT().ReportGauge(metrics.ConnectedClients, gomock.Any(), gomock.Any())
 	mockMetricsReporter.EXPECT().ReportSummary(metrics.ResponseTime, errorTags, gomock.Any())
 
-	mockConn.EXPECT().RemoteAddr().Return(&mockAddr{}).Times(4)
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{}).Times(4)
 	mockConn.EXPECT().Close().Do(func() {
 		wg.Done()
 	})
@@ -1314,6 +1454,8 @@ func TestAgentWriteChSendWriteTimeout(t *testing.T) {
 	mockSerializer.EXPECT().GetName()
 
 	mockEncoder := codecmocks.NewMockPacketEncoder(ctrl)
+	heartbeatAndHandshakeMocks(mockEncoder)
+
 	mockConn := mocks.NewMockPlayerConn(ctrl)
 	messageEncoder := message.NewMessagesEncoder(false)
 	mockMetricsReporter := metricsmocks.NewMockReporter(ctrl)
@@ -1336,7 +1478,7 @@ func TestAgentWriteChSendWriteTimeout(t *testing.T) {
 
 	mockMetricsReporter.EXPECT().ReportSummary(metrics.ResponseTime, gomock.Any(), gomock.Any()).Times(2)
 
-	mockConn.EXPECT().RemoteAddr().Return(&mockAddr{}).Times(5)
+	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{}).Times(5)
 	mockConn.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil).Times(2)
 	mockConn.EXPECT().Write(expectedFirstPacket).Do(func(b []byte) {
 		time.Sleep(writeTimeout * 2)

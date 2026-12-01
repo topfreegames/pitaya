@@ -32,6 +32,7 @@ import (
 	"github.com/topfreegames/pitaya/v3/pkg/constants"
 	"github.com/topfreegames/pitaya/v3/pkg/logger"
 	"github.com/topfreegames/pitaya/v3/pkg/util"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	logutil "go.etcd.io/etcd/client/pkg/v3/logutil"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/namespace"
@@ -592,7 +593,7 @@ func (sd *etcdServiceDiscovery) SyncServers(firstSync bool) error {
 	sd.printServers()
 	sd.lastSyncTime = time.Now()
 	elapsed := time.Since(start)
-	logger.Log.Infof("SyncServers took : %s to run", elapsed)
+	logger.Log.Debugf("SyncServers took : %s to run", elapsed)
 	return nil
 }
 
@@ -661,7 +662,14 @@ func (sd *etcdServiceDiscovery) watchEtcdChanges() {
 			case wResp, ok := <-chn:
 				if wResp.Err() != nil {
 					logger.Log.Warnf("etcd watcher response error: %s", wResp.Err())
-					time.Sleep(100 * time.Millisecond)
+					switch wResp.Err() {
+					case rpctypes.ErrCompacted, rpctypes.ErrFutureRev:
+						logger.Log.Warn("etcd revision error, restarting watcher from current revision")
+						chn = sd.cli.Watch(context.Background(), "servers/", clientv3.WithPrefix())
+					default:
+						time.Sleep(100 * time.Millisecond)
+					}
+					continue
 				}
 				if !ok {
 					logger.Log.Error("etcd watcher died, retrying to watch in 1 second")

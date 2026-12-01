@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/topfreegames/pitaya/v3/pkg/config"
@@ -416,13 +417,32 @@ func (a *agentImpl) GetStatus() int32 {
 
 // Kick sends a kick packet to a client
 func (a *agentImpl) Kick(ctx context.Context) error {
-	// packet encode
 	p, err := a.encoder.Encode(packet.Kick, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("agent kick failed: %w", err)
 	}
-	_, err = a.conn.Write(p)
-	return err
+	if err := a.writeToConnection(ctx, p); err != nil {
+		if e.Is(err, net.ErrClosed) {
+			return errors.NewError(fmt.Errorf("agent kick failed: %w", err), errors.ErrClientClosedRequest)
+		}
+
+		if e.Is(err, os.ErrDeadlineExceeded) {
+			return errors.NewError(fmt.Errorf("agent kick failed: %w", err), errors.ErrRequestTimeout)
+		}
+
+		var opError *net.OpError
+		if e.As(err, &opError) {
+			if e.Is(opError.Err, syscall.EPIPE) {
+				return errors.NewError(fmt.Errorf("agent kick failed: %w", err), errors.ErrClosedRequest)
+			}
+			if e.Is(opError.Err, syscall.ECONNRESET) {
+				return errors.NewError(fmt.Errorf("agent kick failed: %w", err), errors.ErrClientClosedRequest)
+			}
+		}
+
+		return errors.NewError(fmt.Errorf("agent kick failed: %w", err), errors.ErrClosedRequest)
+	}
+	return nil
 }
 
 // SetLastAt sets the last at to now
