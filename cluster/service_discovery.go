@@ -36,3 +36,15 @@ type ServiceDiscovery interface {
 	IsConnected(ctx context.Context) bool
 	interfaces.Module
 }
+
+// ServingToggler is implemented by service discovery clients that can take
+// the server out of discovery and put it back without shutting it down.
+// While not serving, other servers stop listing it, so they stop routing
+// requests and RPCs to it. It keeps running and keeps its registration, so it
+// can rejoin as soon as it can serve again. The default etcd client
+// implements it; get it with a type assertion on the ServiceDiscovery, for
+// example from Builder.ServiceDiscovery.
+type ServingToggler interface {
+	SetServing(ctx context.Context, serving bool) error
+	IsServing() bool
+}
