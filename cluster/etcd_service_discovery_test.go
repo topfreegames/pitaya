@@ -23,6 +23,8 @@ package cluster
 import (
 	"context"
 	"math"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -522,4 +524,135 @@ func TestEtcdWatcherCompactionErrorHandling(t *testing.T) {
 
 	assert.NotNil(t, rpctypes.ErrCompacted)
 	assert.NotNil(t, rpctypes.ErrFutureRev)
+}
+
+// The SetServing tests are not parallel: the etcd integration helper skips a
+// test when other paused parallel tests look like leaked goroutines. They shut
+// every service discovery down so its goroutines don't fail the leak check.
+
+func TestEtcdSDSetServing(t *testing.T) {
+	for _, table := range etcdSDTables {
+		t.Run(table.server.ID, func(t *testing.T) {
+			config := config.NewDefaultPitayaConfig().Cluster.SD.Etcd
+			c, cli := helpers.GetTestEtcd(t)
+			defer c.Terminate(t)
+			e := getEtcdSD(t, config, table.server, cli)
+			assert.NoError(t, e.Init())
+			defer e.Shutdown()
+			key := getKey(table.server.ID, table.server.Type)
+			assert.True(t, e.IsServing())
+
+			err := e.SetServing(context.TODO(), false)
+			assert.NoError(t, err)
+			assert.False(t, e.IsServing())
+			v, err := cli.Get(context.TODO(), key)
+			assert.NoError(t, err)
+			assert.Equal(t, 0, len(v.Kvs))
+			// the lease stays alive, so the server can rejoin with it
+			ttl, err := cli.TimeToLive(context.TODO(), e.leaseID)
+			assert.NoError(t, err)
+			assert.Greater(t, ttl.TTL, int64(0))
+
+			err = e.SetServing(context.TODO(), true)
+			assert.NoError(t, err)
+			assert.True(t, e.IsServing())
+			v, err = cli.Get(context.TODO(), key)
+			assert.NoError(t, err)
+			assert.Equal(t, 1, len(v.Kvs))
+			assert.Equal(t, table.server.AsJSONString(), string(v.Kvs[0].Value))
+			assert.Equal(t, int64(e.leaseID), v.Kvs[0].Lease)
+		})
+	}
+}
+
+func TestEtcdSDSetServingIsIdempotent(t *testing.T) {
+	config := config.NewDefaultPitayaConfig().Cluster.SD.Etcd
+	c, cli := helpers.GetTestEtcd(t)
+	defer c.Terminate(t)
+	server := NewServer("backend-1", "type1", false, nil)
+	e := getEtcdSD(t, config, server, cli)
+	assert.NoError(t, e.Init())
+	defer e.Shutdown()
+
+	assert.NoError(t, e.SetServing(context.TODO(), false))
+	assert.NoError(t, e.SetServing(context.TODO(), false))
+	assert.False(t, e.IsServing())
+	assert.NoError(t, e.SetServing(context.TODO(), true))
+	assert.NoError(t, e.SetServing(context.TODO(), true))
+	assert.True(t, e.IsServing())
+	v, err := cli.Get(context.TODO(), getKey(server.ID, server.Type))
+	assert.NoError(t, err)
+	assert.Equal(t, 1, len(v.Kvs))
+}
+
+func TestEtcdSDSetServingWithoutClient(t *testing.T) {
+	config := config.NewDefaultPitayaConfig().Cluster.SD.Etcd
+	server := NewServer("backend-1", "type1", false, nil)
+	e := getEtcdSD(t, config, server, nil)
+	err := e.SetServing(context.TODO(), false)
+	assert.ErrorIs(t, err, constants.ErrServiceDiscoveryNotInitialized)
+	assert.True(t, e.IsServing())
+}
+
+func TestEtcdSDBootstrapServerWhileNotServing(t *testing.T) {
+	config := config.NewDefaultPitayaConfig().Cluster.SD.Etcd
+	c, cli := helpers.GetTestEtcd(t)
+	defer c.Terminate(t)
+	server := NewServer("backend-1", "type1", false, nil)
+	e := getEtcdSD(t, config, server, cli)
+	assert.NoError(t, e.Init())
+	defer e.Shutdown()
+	assert.NoError(t, e.SetServing(context.TODO(), false))
+
+	// a lease renewal re-bootstraps the server; it must not put it back
+	assert.NoError(t, e.grantLease())
+	assert.NoError(t, e.bootstrapServer(server))
+	v, err := cli.Get(context.TODO(), getKey(server.ID, server.Type))
+	assert.NoError(t, err)
+	assert.Equal(t, 0, len(v.Kvs))
+
+	// rejoining uses the renewed lease
+	assert.NoError(t, e.SetServing(context.TODO(), true))
+	v, err = cli.Get(context.TODO(), getKey(server.ID, server.Type))
+	assert.NoError(t, err)
+	assert.Equal(t, 1, len(v.Kvs))
+	assert.Equal(t, int64(e.leaseID), v.Kvs[0].Lease)
+}
+
+func TestEtcdSDSetServingSeenByOtherServers(t *testing.T) {
+	config := config.NewDefaultPitayaConfig().Cluster.SD.Etcd
+	c, _ := helpers.GetTestEtcd(t)
+	defer c.Terminate(t)
+
+	// Init namespaces the client it is given, so each server gets its own.
+	newSD := func(server *Server) *etcdServiceDiscovery {
+		cli, err := c.NewClientV3(0)
+		assert.NoError(t, err)
+		t.Cleanup(func() { cli.Close() })
+		e := getEtcdSD(t, config, server, cli)
+		assert.NoError(t, e.Init())
+		t.Cleanup(func() { e.Shutdown() })
+		return e
+	}
+	watcher := newSD(NewServer("frontend-1", "connector", true, nil))
+	sick := newSD(NewServer("backend-1", "metagame", false, nil))
+	newSD(NewServer("backend-2", "metagame", false, nil))
+
+	backendIDs := func() string {
+		servers, _ := watcher.GetServersByType("metagame")
+		ids := make([]string, 0, len(servers))
+		for id := range servers {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		return strings.Join(ids, ",")
+	}
+	helpers.ShouldEventuallyReturn(t, backendIDs, "backend-1,backend-2")
+
+	assert.NoError(t, sick.SetServing(context.TODO(), false))
+	helpers.ShouldEventuallyReturn(t, backendIDs, "backend-2")
+
+	// the server comes back even though the watcher had seen it before
+	assert.NoError(t, sick.SetServing(context.TODO(), true))
+	helpers.ShouldEventuallyReturn(t, backendIDs, "backend-1,backend-2")
 }

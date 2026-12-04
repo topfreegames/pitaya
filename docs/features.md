@@ -164,6 +164,8 @@ The desired serializer can be set by the application by calling the `SetSerializ
 
 Servers operating in cluster mode must have a service discovery client to be able to work. Pitaya comes with a default client using etcd, which is used if no other client is defined. The service discovery client is responsible for registering the server and keeping the list of valid servers updated, as well as providing information about requested servers as needed.
 
+A server can also leave discovery without shutting down, for example while it can't reach a dependency it needs to serve requests, and rejoin once it recovers. The default etcd client implements `cluster.ServingToggler`: `SetServing(ctx, false)` deletes the server's key but keeps its lease alive, so other servers stop routing requests and RPCs to it, and `SetServing(ctx, true)` puts the key back. Get it with a type assertion on the service discovery, for example `builder.ServiceDiscovery.(cluster.ServingToggler)`. Taking every server of a type out at once leaves nothing to route to, so applications should limit how many servers are out at the same time.
+
 ## Sessions
 
 Every connection established by the clients has an associated session instance, which is ephemeral and destroyed when the connection closes. Sessions are part of the core functionality of Pitaya, because they allow asynchronous communication with the clients and storage of data between requests. The main features of sessions are:

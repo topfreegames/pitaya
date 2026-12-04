@@ -69,7 +69,13 @@ type etcdServiceDiscovery struct {
 	serverTypesBlacklist   []string
 	syncServersParallelism int
 	syncServersRunning     chan bool
+	// servingLock guards notServing and leaseID, so that SetServing and a
+	// lease renewal (which re-puts the server key) never interleave.
+	servingLock sync.Mutex
+	notServing  bool
 }
+
+var _ ServingToggler = (*etcdServiceDiscovery)(nil)
 
 // NewEtcdServiceDiscovery ctor
 func NewEtcdServiceDiscovery(
@@ -196,11 +202,13 @@ func (sd *etcdServiceDiscovery) grantLease() error {
 	if err != nil {
 		return err
 	}
+	sd.servingLock.Lock()
 	sd.leaseID = l.ID
+	sd.servingLock.Unlock()
 	logger.Log.Debugf("sd: got leaseID: %x", l.ID)
 	// this will keep alive forever, when channel c is closed
 	// it means we probably have to rebootstrap the lease
-	c, err := sd.cli.KeepAlive(context.TODO(), sd.leaseID)
+	c, err := sd.cli.KeepAlive(context.TODO(), l.ID)
 	if err != nil {
 		return err
 	}
@@ -221,12 +229,59 @@ func (sd *etcdServiceDiscovery) addServerIntoEtcd(server *Server) error {
 }
 
 func (sd *etcdServiceDiscovery) bootstrapServer(server *Server) error {
-	if err := sd.addServerIntoEtcd(server); err != nil {
+	sd.servingLock.Lock()
+	var err error
+	// A server taken out of discovery with SetServing(false) must stay out
+	// when its lease is renewed; SetServing(true) puts it back.
+	if !sd.notServing {
+		err = sd.addServerIntoEtcd(server)
+	}
+	sd.servingLock.Unlock()
+	if err != nil {
 		return err
 	}
 
 	sd.SyncServers(true)
 	return nil
+}
+
+// SetServing takes this server out of discovery (serving=false) or puts it
+// back (serving=true) without shutting it down. The lease keeps being
+// renewed meanwhile, so the server rejoins with the same lease. Other servers
+// see the change through their etcd watch: the key delete removes this server
+// from their lists, and the put adds it back.
+func (sd *etcdServiceDiscovery) SetServing(ctx context.Context, serving bool) error {
+	if sd.cli == nil {
+		return constants.ErrServiceDiscoveryNotInitialized
+	}
+
+	sd.servingLock.Lock()
+	defer sd.servingLock.Unlock()
+
+	key := getKey(sd.server.ID, sd.server.Type)
+	if serving {
+		if _, err := sd.cli.Put(ctx, key, sd.server.AsJSONString(), clientv3.WithLease(sd.leaseID)); err != nil {
+			return err
+		}
+		sd.notServing = false
+		logger.Log.Infof("sd: server %s is serving again, added back to discovery", sd.server.ID)
+		return nil
+	}
+
+	if _, err := sd.cli.Delete(ctx, key); err != nil {
+		return err
+	}
+	sd.notServing = true
+	logger.Log.Warnf("sd: server %s is not serving, removed from discovery", sd.server.ID)
+	return nil
+}
+
+// IsServing reports whether this server is listed in discovery, that is,
+// whether SetServing(false) has not taken it out.
+func (sd *etcdServiceDiscovery) IsServing() bool {
+	sd.servingLock.Lock()
+	defer sd.servingLock.Unlock()
+	return !sd.notServing
 }
 
 // AddListener adds a listener to etcd service discovery
