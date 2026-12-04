@@ -112,6 +112,7 @@ func TestWSAcceptorListenAndServeTLS(t *testing.T) {
 			mustConnectToWS(t, table.write, w, "wss")
 			conn := helpers.ShouldEventuallyReceive(t, c, 100*time.Millisecond).(*WSConn)
 			assert.NotNil(t, conn)
+			assert.True(t, w.IsRunning())
 		})
 	}
 }
