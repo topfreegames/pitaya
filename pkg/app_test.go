@@ -170,7 +170,7 @@ func TestSetDictionary(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, dict, message.GetDictionary())
 
-	app.running = true
+	app.running.Store(true)
 	err = app.SetDictionary(dict)
 	assert.EqualError(t, constants.ErrChangeDictionaryWhileRunning, err.Error())
 }
@@ -190,7 +190,7 @@ func TestAddRoute(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	app.running = true
+	app.running.Store(true)
 	err = app.AddRoute("somesv", func(ctx context.Context, route *route.Route, payload []byte, servers map[string]*cluster.Server) (*cluster.Server, error) {
 		return nil, nil
 	})
@@ -278,7 +278,7 @@ func TestStartAndListenStandalone(t *testing.T) {
 		app.Start()
 	}()
 	helpers.ShouldEventuallyReturn(t, func() bool {
-		return app.running
+		return app.running.Load()
 	}, true)
 
 	assert.NotNil(t, app.handlerService)
@@ -327,7 +327,7 @@ func TestStartAndListenCluster(t *testing.T) {
 		app.Start()
 	}()
 	helpers.ShouldEventuallyReturn(t, func() bool {
-		return app.running
+		return app.running.Load()
 	}, true)
 
 	assert.NotNil(t, app.handlerService)

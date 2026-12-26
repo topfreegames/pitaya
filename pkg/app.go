@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -141,7 +142,7 @@ type App struct {
 	rpcClient         cluster.RPCClient
 	rpcServer         cluster.RPCServer
 	metricsReporters  []metrics.Reporter
-	running           bool
+	running           atomic.Bool
 	serializer        serialize.Serializer
 	server            *cluster.Server
 	serverMode        ServerMode
@@ -194,7 +195,6 @@ func NewApp(
 		acceptors:         acceptors,
 		metricsReporters:  metricsReporters,
 		serverMode:        serverMode,
-		running:           false,
 		serializer:        serializer,
 		router:            router,
 		handlerComp:       make([]regComp, 0),
@@ -261,7 +261,7 @@ func (app *App) GetServers() []*cluster.Server {
 // doesn't cover acceptors, only the pitaya internal registration and modules
 // initialization.
 func (app *App) IsRunning() bool {
-	return app.running
+	return app.running.Load()
 }
 
 // SetLogger logger setter
@@ -330,7 +330,7 @@ func (app *App) Start() {
 
 	defer func() {
 		timer.GlobalTicker.Stop()
-		app.running = false
+		app.running.Store(false)
 	}()
 
 	sg := make(chan os.Signal, 1)
@@ -430,12 +430,12 @@ func (app *App) listen() {
 
 	logger.Log.Info("all modules started!")
 
-	app.running = true
+	app.running.Store(true)
 }
 
 // SetDictionary sets routes map
 func (app *App) SetDictionary(dict map[string]uint16) error {
-	if app.running {
+	if app.running.Load() {
 		return constants.ErrChangeDictionaryWhileRunning
 	}
 	return message.SetDictionary(dict)
@@ -447,7 +447,7 @@ func (app *App) AddRoute(
 	routingFunction router.RoutingFunc,
 ) error {
 	if app.router != nil {
-		if app.running {
+		if app.running.Load() {
 			return constants.ErrChangeRouteWhileRunning
 		}
 		app.router.AddRoute(serverType, routingFunction)
